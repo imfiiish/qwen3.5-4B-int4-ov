@@ -1,0 +1,210 @@
+"""Shared helpers for running Qwen3.5-4B (OpenVINO INT4 IR) with OpenVINO GenAI."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import threading
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+import openvino as ov
+import openvino_genai as ov_genai
+import requests
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_MODEL_PATH = str(HERE / "models" / "Qwen3.5-4B-int4-ov")
+DEFAULT_DEVICE = os.environ.get("OV_DEVICE", "GPU")
+THINK_CLOSE = "</think>"
+
+_generation_lock = threading.Lock()
+
+
+def acquire_lock() -> None:
+    """OpenVINO GenAI pipelines are not thread-safe: serialize all generations."""
+    _generation_lock.acquire()
+
+
+def release_lock() -> None:
+    if _generation_lock.locked():
+        _generation_lock.release()
+
+
+def load_pipeline(
+    model_path: str = DEFAULT_MODEL_PATH,
+    device: str = DEFAULT_DEVICE,
+    use_mtp: bool = False,
+) -> ov_genai.VLMPipeline:
+    """Load the VLM pipeline.
+
+    use_mtp=True enables the bundled Multi-Token-Prediction speculative decoding
+    head (greedy decoding only, prefix caching disabled -- see model card).
+    """
+    if not Path(model_path).exists():
+        raise FileNotFoundError(
+            f"Model not found at {model_path!r}. Run ./download_model.sh first."
+        )
+    if use_mtp:
+        scheduler_config = ov_genai.SchedulerConfig()
+        scheduler_config.enable_prefix_caching = False
+        draft = ov_genai.draft_model(model_path, device)
+        return ov_genai.VLMPipeline(
+            model_path,
+            device,
+            draft_model=draft,
+            scheduler_config=scheduler_config,
+        )
+    return ov_genai.VLMPipeline(model_path, device)
+
+
+# ---------------------------------------------------------------- images
+
+
+def image_to_tensor(image: Image.Image) -> ov.Tensor:
+    """PIL image -> NHWC uint8 ov.Tensor expected by VLMPipeline."""
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    return ov.Tensor(np.asarray(image)[None])
+
+
+def open_image(src: str | bytes) -> Image.Image:
+    """Open an image from raw bytes, a data URI, an http(s) URL or a local path."""
+    if isinstance(src, (bytes, bytearray)):
+        return Image.open(io.BytesIO(src))
+    src = src.strip()
+    if src.startswith("data:"):
+        _, _, b64 = src.partition(",")
+        return Image.open(io.BytesIO(base64.b64decode(b64)))
+    if src.startswith(("http://", "https://")):
+        resp = requests.get(src, timeout=60, stream=True)
+        resp.raise_for_status()
+        return Image.open(io.BytesIO(resp.content))
+    if src.startswith("file://"):
+        src = src[len("file://") :]
+    return Image.open(src)
+
+
+def load_image_tensors(sources: Iterable[str | bytes]) -> list[ov.Tensor]:
+    return [image_to_tensor(open_image(s)) for s in sources]
+
+
+# ---------------------------------------------------------- chat history
+
+
+def build_history(
+    messages: Iterable[dict[str, Any]],
+    enable_thinking: bool | None = None,
+) -> tuple[ov_genai.ChatHistory, list[ov.Tensor]]:
+    """Convert OpenAI-style chat messages into a GenAI ChatHistory + image tensors.
+
+    Images are referenced in the prompt with the universal ``<ov_genai_image_i>``
+    media tags, where ``i`` is the index into the returned image list.
+    """
+    history = ov_genai.ChatHistory()
+    images: list[ov.Tensor] = []
+
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content")
+        if content is None:
+            content = ""
+        if isinstance(content, str):
+            history.append({"role": role, "content": content})
+            continue
+
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                parts.append(str(item))
+                continue
+            kind = item.get("type")
+            if kind == "text":
+                parts.append(item.get("text", ""))
+            elif kind in ("image_url", "input_image", "image"):
+                raw = item.get("image_url", item.get("url", item.get("image")))
+                if isinstance(raw, dict):
+                    raw = raw.get("url", "")
+                parts.append(f"<ov_genai_image_{len(images)}>")
+                images.append(image_to_tensor(open_image(raw)))
+            else:
+                # unknown part types: ignore gracefully
+                continue
+        history.append({"role": role, "content": "".join(parts)})
+
+    if enable_thinking is not None:
+        history.set_extra_context({"enable_thinking": enable_thinking})
+    return history, images
+
+
+def split_reasoning(text: str) -> tuple[str | None, str]:
+    """Split model output into (reasoning, answer) using the closing think tag."""
+    if THINK_CLOSE in text:
+        reasoning, _, answer = text.partition(THINK_CLOSE)
+        answer = answer.lstrip("\n")
+        return reasoning.strip() or None, answer
+    return None, text
+
+
+class ReasoningStreamSplitter:
+    """Incrementally separate reasoning text from the final answer while streaming."""
+
+    def __init__(self, expect_reasoning: bool = True) -> None:
+        self._expect_reasoning = expect_reasoning
+        self._seen_close = False
+        self._buf = ""
+        self._pending = ""
+        self.reasoning = ""
+        self.answer = ""
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        """Feed a chunk; return list of ('reasoning'|'content', text) deltas."""
+        if not self._expect_reasoning:
+            if chunk:
+                self.answer += chunk
+                return [("content", chunk)]
+            return []
+        if self._seen_close:
+            if chunk:
+                self.answer += chunk
+                return [("content", chunk)]
+            return []
+
+        self._pending += chunk
+        idx = self._pending.find(THINK_CLOSE)
+        if idx != -1:
+            self._seen_close = True
+            reasoning_part = self._pending[:idx]
+            answer_part = self._pending[idx + len(THINK_CLOSE) :].lstrip("\n")
+            self._pending = ""
+            out: list[tuple[str, str]] = []
+            if reasoning_part:
+                self.reasoning += reasoning_part
+                out.append(("reasoning", reasoning_part))
+            if answer_part:
+                self.answer += answer_part
+                out.append(("content", answer_part))
+            return out
+
+        # hold back a tail that could be a partial closing tag
+        keep = len(THINK_CLOSE) - 1
+        if len(self._pending) > keep:
+            safe = self._pending[:-keep]
+            self._pending = self._pending[-keep:]
+            self.reasoning += safe
+            return [("reasoning", safe)]
+        return []
+
+    def flush(self) -> list[tuple[str, str]]:
+        """Flush remaining buffered text (no closing tag was seen)."""
+        if not self._pending:
+            return []
+        rest = self._pending
+        self._pending = ""
+        if self._seen_close:
+            self.answer += rest
+            return [("content", rest)]
+        self.reasoning += rest
+        return [("reasoning", rest)]

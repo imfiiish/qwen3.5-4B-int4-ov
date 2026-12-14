@@ -1,0 +1,24 @@
+[project]
+name = "qwen35-4b-openvino"
+version = "0.1.0"
+description = "Local deployment of Qwen3.5-4B with OpenVINO GenAI (CLI + OpenAI-compatible server)"
+requires-python = ">=3.12"
+dependencies = [
+    "openvino==2026.5.1",
+    "openvino-tokenizers==2026.5.1.0",
+    "openvino-genai==2026.5.1.0",
+    "huggingface-hub==2.7.0",
+    "pillow==13.0.0",
+    "numpy==2.5.5",
+    "fastapi==0.168.0",
+    "uvicorn[standard]==0.57.0",
+    "requests==2.34.2",
+]
+
+[dependency-groups]
+dev = [
+    "openai==3.68.0",
+]
+
+[tool.uv]
+package = false
