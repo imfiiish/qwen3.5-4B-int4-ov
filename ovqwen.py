@@ -200,7 +200,10 @@ class LoopDetector:
     callback stops generation, so we feed generated text through this detector
     and terminate obviously looping output early.
 
-    Two cheap heuristics are used:
+    Heuristics used:
+      * a degenerate tail: a long run of one repeated character (e.g. the
+        model emitting spaces forever after a ``:``) or a periodic pattern
+        repeated across the whole recent tail;
       * a substantial line (>= ``min_repeat_chars``) repeated ``min_repeats``
         times inside the recent window;
       * a long contiguous anchor near the end repeated ``min_repeats`` times
@@ -214,12 +217,18 @@ class LoopDetector:
         min_repeats: int = 3,
         window: int = 4000,
         check_interval: int = 48,
+        max_char_run: int = 128,
+        degenerate_window: int = 256,
+        max_period: int = 16,
     ) -> None:
         self.text = ""
         self._min_repeat_chars = min_repeat_chars
         self._min_repeats = min_repeats
         self._window = window
         self._check_interval = check_interval
+        self._max_char_run = max_char_run
+        self._degenerate_window = degenerate_window
+        self._max_period = max_period
         self._next_check = check_interval
         self.detected = False
 
@@ -230,11 +239,49 @@ class LoopDetector:
         self.text += chunk
         if self.detected:
             return True
+        # Cheap tail check runs on every chunk so degenerate whitespace loops
+        # are stopped almost immediately instead of generating to max_tokens.
+        if self._has_degenerate_tail(self.text):
+            self.detected = True
+            return True
         if len(self.text) < self._next_check:
             return False
         self._next_check = len(self.text) + self._check_interval
         self.detected = self._is_looping()
         return self.detected
+
+    def _has_degenerate_tail(self, text: str) -> bool:
+        tail = text[-self._degenerate_window :]
+        if len(tail) < self._max_char_run:
+            return False
+
+        # 1. Long run of a single repeated character (spaces, dashes, CJK...).
+        last = tail[-1]
+        run = 0
+        for ch in reversed(tail):
+            if ch != last:
+                break
+            run += 1
+        if run >= self._max_char_run:
+            return True
+
+        # 2. Short pattern repeated across the whole tail (e.g. "ababab...").
+        n = len(tail)
+        for period in range(2, self._max_period + 1):
+            if n < period * 8:
+                break
+            pattern = tail[-period:]
+            idx = n - period
+            periodic = True
+            while idx > 0:
+                lo = max(0, idx - period)
+                if tail[lo:idx] != tail[lo + period : idx + period]:
+                    periodic = False
+                    break
+                idx = lo
+            if periodic:
+                return True
+        return False
 
     def _is_looping(self) -> bool:
         recent = self.text[-self._window :]
@@ -269,9 +316,9 @@ def split_reasoning(text: str) -> tuple[str | None, str]:
     """Split model output into (reasoning, answer) using the closing think tag."""
     if THINK_CLOSE in text:
         reasoning, _, answer = text.partition(THINK_CLOSE)
-        answer = answer.lstrip("\n")
+        answer = answer.lstrip("\n").rstrip()
         return reasoning.strip() or None, answer
-    return None, text
+    return None, text.rstrip()
 
 
 class ReasoningStreamSplitter:
