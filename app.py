@@ -19,6 +19,7 @@ import openvino_genai as ov_genai
 from ovqwen import (
     DEFAULT_DEVICE,
     DEFAULT_MODEL_PATH,
+    LoopDetector,
     ReasoningStreamSplitter,
     apply_model_eos,
     build_history,
@@ -43,14 +44,19 @@ def generate(pipe, messages, args, enable_thinking: bool):
     apply_model_eos(pipe, cfg)
     splitter = (ReasoningStreamSplitter(expect_reasoning=enable_thinking)
                if args.separate_reasoning else None)
+    detector = LoopDetector()
+    looped = False
     started = time.time()
     first_token_at = None
     chunks: list[str] = []
 
     def streamer(text: str) -> bool:
-        nonlocal first_token_at
+        nonlocal first_token_at, looped
         if first_token_at is None:
             first_token_at = time.time()
+        if text and detector.feed(text):
+            looped = True
+            return True
         if splitter is None:
             chunks.append(text)
             sys.stdout.write(text)
@@ -78,6 +84,9 @@ def generate(pipe, messages, args, enable_thinking: bool):
     elapsed = time.time() - started
     n = result.perf_metrics.get_num_generated_tokens()
     print()
+    if looped:
+        notice = "[stopped: repetitive output loop detected]"
+        print(notice, file=sys.stderr if args.quiet_stats else sys.stdout)
     if elapsed > 0 and n:
         ttft = (first_token_at - started) if first_token_at else 0.0
         print(

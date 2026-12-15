@@ -62,7 +62,10 @@ uv run python app.py
 
 Environment variables: `MODEL_PATH`, `OV_DEVICE` (default `GPU`), `HOST`
 (default `127.0.0.1`), `PORT` (default `8000`), `API_KEY` (optional bearer token),
-`ENABLE_THINKING` (default `1`), `MTP` (default `0`), `MAX_NEW_TOKENS` (default `2048`).
+`ENABLE_THINKING` (default `1`), `MTP` (default `0`), `MAX_NEW_TOKENS` (default `2048`),
+`LOOP_DETECTION` (default `1`: stop degenerate repeated output early) and
+`THINKING_FALLBACK` (default `1`: if a repetition loop happens inside the thinking
+block before any answer, retry once with thinking disabled).
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -104,7 +107,13 @@ for chunk in resp:
 
 Notes:
 - The pipeline is guarded by a lock: requests are processed **one at a time**
-  (a single -4B model instance saturates the GPU).
+  (a single -4B model instance saturates the GPU). If a streaming client
+  disconnects/aborts, generation is cancelled and the lock is only released after
+  the worker thread has actually stopped, so a new request never overlaps a
+  still-running `generate()` call.
+- Degenerate repetition loops in generated text are detected and cut off; if the
+  loop happened while thinking, the request automatically falls back to a
+  thinking-disabled generation so an answer is still produced.
 - `/health` returns model path, device and MTP flag.
 - The `openai` Python SDK is in the `dev` dependency group (`uv sync` installs it)
   for the example above; it is not required to run the server.

@@ -23,6 +23,7 @@ Environment variables:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import threading
@@ -40,6 +41,8 @@ from pydantic import BaseModel, ConfigDict
 from ovqwen import (
     DEFAULT_DEVICE,
     DEFAULT_MODEL_PATH,
+    THINK_CLOSE,
+    LoopDetector,
     ReasoningStreamSplitter,
     acquire_lock,
     apply_model_eos,
@@ -246,7 +249,7 @@ def chat_completions(req: ChatCompletionRequest, _: None = Depends(check_auth)):
         raise HTTPException(status_code=400, detail="messages must not be empty")
 
     enable_thinking = resolve_thinking(req)
-    cfg = make_generation_config(
+    cfg_kwargs = dict(
         max_tokens=req.max_completion_tokens or req.max_tokens,
         temperature=req.temperature,
         top_p=req.top_p,
@@ -258,6 +261,9 @@ def chat_completions(req: ChatCompletionRequest, _: None = Depends(check_auth)):
         repetition_penalty=req.repetition_penalty,
         use_mtp=STATE.get("use_mtp", False),
     )
+    cfg = make_generation_config(**cfg_kwargs)
+    loop_detection = env_bool("LOOP_DETECTION", True)
+    thinking_fallback = env_bool("THINKING_FALLBACK", True)
 
     try:
         history, images = build_history(req.messages, enable_thinking=enable_thinking)
@@ -273,10 +279,43 @@ def chat_completions(req: ChatCompletionRequest, _: None = Depends(check_auth)):
     if not req.stream:
         acquire_lock()
         try:
-            kwargs = {"generation_config": cfg}
+            loop_hit = [False]
+            loop_in_reasoning = [False]
+            detector = LoopDetector() if loop_detection else None
+
+            def detect_streamer(text: str) -> bool:
+                if detector is not None and text and detector.feed(text):
+                    loop_hit[0] = True
+                    loop_in_reasoning[0] = (
+                        enable_thinking and THINK_CLOSE not in detector.text
+                    )
+                    return True
+                return False
+
+            kwargs = {"generation_config": cfg, "streamer": detect_streamer}
             if images:
                 kwargs["images"] = images
             result = pipe.generate(history, **kwargs)
+
+            if loop_hit[0] and loop_in_reasoning[0] and thinking_fallback:
+                # The model looped while thinking (before emitting an answer).
+                # Retry once with thinking disabled so the client gets a reply.
+                fb_history, fb_images = build_history(
+                    req.messages, enable_thinking=False
+                )
+                fb_cfg = make_generation_config(**cfg_kwargs)
+                apply_model_eos(pipe, fb_cfg)
+                fb_detector = LoopDetector() if loop_detection else None
+
+                def fb_streamer(text: str) -> bool:
+                    return bool(
+                        fb_detector is not None and text and fb_detector.feed(text)
+                    )
+
+                fb_kwargs = {"generation_config": fb_cfg, "streamer": fb_streamer}
+                if fb_images:
+                    fb_kwargs["images"] = fb_images
+                result = pipe.generate(fb_history, **fb_kwargs)
         finally:
             release_lock()
         text = result.texts[0]
@@ -299,7 +338,7 @@ def chat_completions(req: ChatCompletionRequest, _: None = Depends(check_auth)):
 
     include_usage = bool((req.stream_options or {}).get("include_usage"))
 
-    def event_stream() -> Iterator[str]:
+    async def event_stream():
         def chunk(delta: dict[str, Any] | None, finish: str | None = None,
                   usage: dict[str, int] | None = None) -> str:
             payload: dict[str, Any] = {
@@ -321,86 +360,163 @@ def chat_completions(req: ChatCompletionRequest, _: None = Depends(check_auth)):
                 payload["usage"] = usage
             return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-        acquire_lock()
         result_box: dict[str, Any] = {}
         event_queue: list[tuple[str, str]] = []
-        try:
-            yield chunk({"role": "assistant", "content": ""})
-            splitter = (ReasoningStreamSplitter(expect_reasoning=enable_thinking)
-                       if req.separate_reasoning else None)
+        yield chunk({"role": "assistant", "content": ""})
+        splitter = (ReasoningStreamSplitter(expect_reasoning=enable_thinking)
+                   if req.separate_reasoning else None)
+        detector = LoopDetector() if loop_detection else None
+        loop_hit = [False]
+        loop_in_reasoning = [False]
 
-            def streamer(text: str) -> bool:
-                if splitter is None:
+        def streamer(text: str) -> bool:
+            if detector is not None and text and detector.feed(text):
+                loop_hit[0] = True
+                loop_in_reasoning[0] = (
+                    enable_thinking and THINK_CLOSE not in detector.text
+                )
+                return True
+            if splitter is None:
+                if text:
+                    event_queue.append(("content", text))
+            else:
+                for channel, delta in splitter.feed(text):
+                    event_queue.append((channel, delta))
+            return False
+
+        async for channel, delta in _iter_generation(
+            pipe, history, images, cfg, streamer,
+            event_queue, splitter, result_box,
+        ):
+            if channel == "content":
+                yield chunk({"content": delta})
+            else:
+                yield chunk({"reasoning_content": delta})
+
+        if loop_hit[0] and loop_in_reasoning[0] and thinking_fallback:
+            # Loop happened while thinking, before any answer was produced:
+            # continue with a fresh, thinking-disabled generation.
+            fb_history, fb_images = build_history(
+                req.messages, enable_thinking=False
+            )
+            fb_cfg = make_generation_config(**cfg_kwargs)
+            apply_model_eos(pipe, fb_cfg)
+            event_queue.clear()
+            result_box.clear()
+            fb_splitter = (
+                ReasoningStreamSplitter(expect_reasoning=False)
+                if req.separate_reasoning else None
+            )
+            fb_detector = LoopDetector() if loop_detection else None
+
+            def fb_streamer(text: str) -> bool:
+                if fb_detector is not None and text and fb_detector.feed(text):
+                    return True
+                if fb_splitter is None:
                     if text:
                         event_queue.append(("content", text))
                 else:
-                    for channel, delta in splitter.feed(text):
+                    for channel, delta in fb_splitter.feed(text):
                         event_queue.append((channel, delta))
                 return False
 
-            for channel, delta in _iter_generation(pipe, history, images, cfg,
-                                                   streamer, event_queue,
-                                                   splitter, result_box):
+            async for channel, delta in _iter_generation(
+                pipe, fb_history, fb_images, fb_cfg, fb_streamer,
+                event_queue, fb_splitter, result_box,
+            ):
                 if channel == "content":
                     yield chunk({"content": delta})
                 else:
                     yield chunk({"reasoning_content": delta})
-            final_usage = None
-            if include_usage and "result" in result_box:
-                final_usage = usage_from_result(result_box["result"])
-            yield chunk(None, finish="stop")
-            if include_usage and final_usage is not None:
-                payload = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [],
-                    "usage": final_usage,
-                }
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            yield "data: [DONE]\n\n"
-        finally:
-            release_lock()
+
+        final_usage = None
+        if include_usage and "result" in result_box:
+            final_usage = usage_from_result(result_box["result"])
+        yield chunk(None, finish="stop")
+        if include_usage and final_usage is not None:
+            payload = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [],
+                "usage": final_usage,
+            }
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-def _iter_generation(pipe, history, images, cfg, streamer, event_queue,
-                     splitter, result_box) -> Iterator[tuple[str, str]]:
-    """Run blocking generation on a worker thread and yield deltas as they arrive."""
+_STREAM_DONE = object()
+
+
+async def _iter_generation(pipe, history, images, cfg, streamer, event_queue,
+                           splitter, result_box):
+    """Run blocking generation on a worker thread and yield deltas asynchronously.
+
+    The worker thread owns the global pipeline lock for the full lifetime of
+    ``pipe.generate`` and always releases it in its own ``finally`` block. If
+    the HTTP client disconnects, Starlette cancels this async generator, whose
+    ``finally`` sets ``cancel_event``; the streamer callback then returns True to
+    stop OpenVINO generation. Because the lock is released by the worker itself,
+    an abandoned response can never leak the lock or allow a second
+    ``pipe.generate`` call to overlap the still-running one.
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    cancel_event = threading.Event()
     error: list[BaseException] = []
-    done = threading.Event()
+
+    def emit(item: Any) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:
+            pass
+
+    def drain_events() -> None:
+        while event_queue:
+            emit(event_queue.pop(0))
 
     def worker() -> None:
+        acquire_lock()
         try:
-            kwargs = {"generation_config": cfg, "streamer": streamer}
-            if images:
-                kwargs["images"] = images
-            result_box["result"] = pipe.generate(history, **kwargs)
+            if not cancel_event.is_set():
+                def guarded_streamer(text: str) -> bool:
+                    if cancel_event.is_set():
+                        return True
+                    stop = streamer(text)
+                    drain_events()
+                    return stop
+
+                kwargs = {"generation_config": cfg, "streamer": guarded_streamer}
+                if images:
+                    kwargs["images"] = images
+                result_box["result"] = pipe.generate(history, **kwargs)
         except BaseException as exc:  # noqa: BLE001
             error.append(exc)
         finally:
             if splitter is not None:
                 event_queue.extend(splitter.flush())
-            done.set()
+            drain_events()
+            release_lock()
+            emit(_STREAM_DONE)
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
-    while True:
-        if event_queue:
-            while event_queue:
-                yield event_queue.pop(0)
-            continue
-        if done.is_set():
-            # drain anything appended just before done was set
-            if event_queue:
-                continue
-            break
-        done.wait(0.005)
-    thread.join()
-    if error:
-        raise error[0]
+    try:
+        while True:
+            item = await queue.get()
+            if item is _STREAM_DONE:
+                break
+            yield item
+        await asyncio.to_thread(thread.join)
+        if error:
+            raise error[0]
+    finally:
+        cancel_event.set()
+        # Do not block the event loop here: the worker observes cancel_event on
+        # its next token and releases the pipeline lock in its own finally.
 
 
 @app.post("/v1/completions")
@@ -430,7 +546,12 @@ def completions(req: CompletionRequest, _: None = Depends(check_auth)):
     if not req.stream:
         acquire_lock()
         try:
-            kwargs = {"generation_config": cfg}
+            detector = LoopDetector() if env_bool("LOOP_DETECTION", True) else None
+
+            def detect_streamer(text: str) -> bool:
+                return bool(detector is not None and text and detector.feed(text))
+
+            kwargs = {"generation_config": cfg, "streamer": detect_streamer}
             if images:
                 kwargs["images"] = images
             result = pipe.generate(history, **kwargs)
@@ -445,38 +566,39 @@ def completions(req: CompletionRequest, _: None = Depends(check_auth)):
             "usage": usage_from_result(result),
         }
 
-    def event_stream() -> Iterator[str]:
-        acquire_lock()
-        try:
-            queue: list[str] = []
-            result_box: dict[str, Any] = {}
+    async def event_stream():
+        event_queue: list[tuple[str, str]] = []
+        result_box: dict[str, Any] = {}
+        detector = LoopDetector() if env_bool("LOOP_DETECTION", True) else None
 
-            def streamer(text: str) -> bool:
-                if text:
-                    queue.append(text)
-                return False
+        def streamer(text: str) -> bool:
+            if detector is not None and text and detector.feed(text):
+                return True
+            if text:
+                event_queue.append(("content", text))
+            return False
 
-            for _channel, delta in _iter_generation(pipe, history, images, cfg,
-                                                    streamer, queue, None, result_box):
-                payload = {
-                    "id": completion_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{"index": 0, "text": delta, "finish_reason": None}],
-                }
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            final = {
+        async for _channel, delta in _iter_generation(
+            pipe, history, images, cfg, streamer,
+            event_queue, None, result_box,
+        ):
+            payload = {
                 "id": completion_id,
                 "object": "text_completion",
                 "created": created,
                 "model": model_id,
-                "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
+                "choices": [{"index": 0, "text": delta, "finish_reason": None}],
             }
-            yield f"data: {json.dumps(final)}\n\n"
-            yield "data: [DONE]\n\n"
-        finally:
-            release_lock()
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        final = {
+            "id": completion_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model_id,
+            "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
+        }
+        yield f"data: {json.dumps(final)}\n\n"
+        yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 

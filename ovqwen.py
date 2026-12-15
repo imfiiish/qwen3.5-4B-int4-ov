@@ -142,11 +142,19 @@ def build_history(
 
     Images are referenced in the prompt with the universal ``<ov_genai_image_i>``
     media tags, where ``i`` is the index into the returned image list.
+
+    OpenVINO GenAI's stateless ``ChatHistory`` only resolves media tags in the
+    **last** message; leaving ``<ov_genai_image_N>`` tags in earlier turns makes
+    ``generate()`` fail with ``Missing image/video/audio with index N (0 provided)``
+    (e.g. a conversation with an image in a previous turn followed by a new
+    image). Previously-attached images are therefore replaced with a plain text
+    placeholder and only the final message's images are loaded/passed through.
     """
+    msg_list = list(messages)
     history = ov_genai.ChatHistory()
     images: list[ov.Tensor] = []
 
-    for msg in messages:
+    for msg_index, msg in enumerate(msg_list):
         role = msg.get("role", "user")
         content = msg.get("content")
         if content is None:
@@ -155,6 +163,7 @@ def build_history(
             history.append({"role": role, "content": content})
             continue
 
+        is_last = msg_index == len(msg_list) - 1
         parts: list[str] = []
         for item in content:
             if not isinstance(item, dict):
@@ -164,6 +173,9 @@ def build_history(
             if kind == "text":
                 parts.append(item.get("text", ""))
             elif kind in ("image_url", "input_image", "image"):
+                if not is_last:
+                    parts.append("[image omitted]")
+                    continue
                 raw = item.get("image_url", item.get("url", item.get("image")))
                 if isinstance(raw, dict):
                     raw = raw.get("url", "")
@@ -177,6 +189,80 @@ def build_history(
     if enable_thinking is not None:
         history.set_extra_context({"enable_thinking": enable_thinking})
     return history, images
+
+
+class LoopDetector:
+    """Detect degenerate repetition in streamed model output.
+
+    Qwen3.5-4B INT4 can get stuck rewriting the same paragraph over and over
+    inside its thinking block (for example endlessly re-drafting and
+    re-counting an essay). Returning ``True`` from an OpenVINO GenAI streamer
+    callback stops generation, so we feed generated text through this detector
+    and terminate obviously looping output early.
+
+    Two cheap heuristics are used:
+      * a substantial line (>= ``min_repeat_chars``) repeated ``min_repeats``
+        times inside the recent window;
+      * a long contiguous anchor near the end repeated ``min_repeats`` times
+        (catches loops without newlines).
+    """
+
+    def __init__(
+        self,
+        *,
+        min_repeat_chars: int = 32,
+        min_repeats: int = 3,
+        window: int = 4000,
+        check_interval: int = 48,
+    ) -> None:
+        self.text = ""
+        self._min_repeat_chars = min_repeat_chars
+        self._min_repeats = min_repeats
+        self._window = window
+        self._check_interval = check_interval
+        self._next_check = check_interval
+        self.detected = False
+
+    def feed(self, chunk: str) -> bool:
+        """Append a generated chunk; return True while a loop is detected."""
+        if not chunk:
+            return self.detected
+        self.text += chunk
+        if self.detected:
+            return True
+        if len(self.text) < self._next_check:
+            return False
+        self._next_check = len(self.text) + self._check_interval
+        self.detected = self._is_looping()
+        return self.detected
+
+    def _is_looping(self) -> bool:
+        recent = self.text[-self._window :]
+
+        # 1. Repeated substantial lines (block-style repetition).
+        counts: dict[str, int] = {}
+        for raw_line in recent.splitlines():
+            line = " ".join(raw_line.split())
+            if len(line) < self._min_repeat_chars:
+                continue
+            counts[line] = counts.get(line, 0) + 1
+            if counts[line] >= self._min_repeats:
+                return True
+
+        # 2. Repeated long contiguous text (loops without line breaks).
+        normalized = " ".join(recent.split())
+        if len(normalized) < self._min_repeat_chars * self._min_repeats:
+            return False
+        for size in (96, self._min_repeat_chars * 2, self._min_repeat_chars):
+            for offset in (0, 64, 128, 192, 256):
+                end = len(normalized) - offset
+                start = end - size
+                if start < 0:
+                    continue
+                anchor = normalized[start:end]
+                if normalized.count(anchor) >= self._min_repeats:
+                    return True
+        return False
 
 
 def split_reasoning(text: str) -> tuple[str | None, str]:
