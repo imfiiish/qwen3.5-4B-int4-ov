@@ -42,6 +42,7 @@ from ovqwen import (
     DEFAULT_MODEL_PATH,
     ReasoningStreamSplitter,
     acquire_lock,
+    apply_model_eos,
     build_history,
     load_pipeline,
     release_lock,
@@ -264,6 +265,7 @@ def chat_completions(req: ChatCompletionRequest, _: None = Depends(check_auth)):
         raise HTTPException(status_code=400, detail=f"invalid request: {exc}")
 
     pipe = STATE["pipe"]
+    apply_model_eos(pipe, cfg)
     model_id = STATE.get("model_id", req.model)
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
@@ -420,6 +422,7 @@ def completions(req: CompletionRequest, _: None = Depends(check_auth)):
     messages = [{"role": "user", "content": req.prompt}]
     history, images = build_history(messages, enable_thinking=env_bool("ENABLE_THINKING", True))
     pipe = STATE["pipe"]
+    apply_model_eos(pipe, cfg)
     model_id = STATE.get("model_id", req.model)
     completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())

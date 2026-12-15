@@ -33,6 +33,43 @@ def release_lock() -> None:
         _generation_lock.release()
 
 
+def model_eos_token_id(pipe: ov_genai.VLMPipeline) -> int | None:
+    """Return the tokenizer's EOS token id (``<|im_end|>`` for Qwen3.5)."""
+    eos = pipe.get_tokenizer().get_eos_token_id()
+    if eos is None or int(eos) < 0:
+        return None
+    return int(eos)
+
+
+def apply_model_eos(
+    pipe: ov_genai.VLMPipeline,
+    cfg: ov_genai.GenerationConfig,
+) -> ov_genai.GenerationConfig:
+    """Force the tokenizer EOS id onto a GenerationConfig.
+
+    The OpenVINO Qwen3.5-4B INT4 IR ships ``generation_config.json`` with
+    ``eos_token_id = 248044`` (``<|endoftext|>``, which is also the pad token),
+    while ``chat_template.jinja`` ends turns with ``<|im_end|>`` (id 248046,
+    reported by the tokenizer as EOS). Without overriding this, generation does
+    not stop at the end of an assistant reply and the model keeps writing fake
+    ``user`` / ``assistant`` turns (e.g. a repeated "hello" transcript loop).
+    """
+    eos = model_eos_token_id(pipe)
+    if eos is not None:
+        cfg.set_eos_token_id(eos)
+    return cfg
+
+
+def configure_pipeline_eos(pipe: ov_genai.VLMPipeline) -> None:
+    """Fix the pipeline's default generation config so callers inherit the right EOS."""
+    eos = model_eos_token_id(pipe)
+    if eos is None:
+        return
+    cfg = pipe.get_generation_config()
+    cfg.set_eos_token_id(eos)
+    pipe.set_generation_config(cfg)
+
+
 def load_pipeline(
     model_path: str = DEFAULT_MODEL_PATH,
     device: str = DEFAULT_DEVICE,
@@ -51,13 +88,16 @@ def load_pipeline(
         scheduler_config = ov_genai.SchedulerConfig()
         scheduler_config.enable_prefix_caching = False
         draft = ov_genai.draft_model(model_path, device)
-        return ov_genai.VLMPipeline(
+        pipe = ov_genai.VLMPipeline(
             model_path,
             device,
             draft_model=draft,
             scheduler_config=scheduler_config,
         )
-    return ov_genai.VLMPipeline(model_path, device)
+    else:
+        pipe = ov_genai.VLMPipeline(model_path, device)
+    configure_pipeline_eos(pipe)
+    return pipe
 
 
 # ---------------------------------------------------------------- images

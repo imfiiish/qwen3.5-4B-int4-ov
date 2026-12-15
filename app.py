@@ -20,6 +20,7 @@ from ovqwen import (
     DEFAULT_DEVICE,
     DEFAULT_MODEL_PATH,
     ReasoningStreamSplitter,
+    apply_model_eos,
     build_history,
     load_pipeline,
 )
@@ -39,6 +40,7 @@ def make_config(args, enable_thinking: bool):
 def generate(pipe, messages, args, enable_thinking: bool):
     history, images = build_history(messages, enable_thinking=enable_thinking)
     cfg = make_config(args, enable_thinking)
+    apply_model_eos(pipe, cfg)
     splitter = (ReasoningStreamSplitter(expect_reasoning=enable_thinking)
                if args.separate_reasoning else None)
     started = time.time()
